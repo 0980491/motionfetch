@@ -13,7 +13,9 @@ numpy. Styles:
              through the kitty protocol (dotscreen.py)
 
 A background color can be keyed out (`key=(rgb, tolerance%)`): matching
-pixels become empty cells — or true transparency in the image style.
+pixels become empty cells — or true transparency in the image style. The
+image style can also cut out just the background around the content and keep
+that color inside it (`key` = a cutout.Cutout).
 
 Every emitted text line is padded to exactly `width` visible columns so the
 player can compose an info box next to the animation without measuring.
@@ -27,6 +29,7 @@ import numpy as np
 from PIL import Image
 
 from . import dotscreen
+from .cutout import Cutout
 from .ansi import RESET, bg, fg
 
 RAMP = " .:-=+*#%@"
@@ -43,6 +46,9 @@ BAYER4 = np.array(
 
 # braille dot weights by (dy, dx), added to U+2800
 BRAILLE_W = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), dtype=np.int32)
+
+DEFAULT_FPS = 15  # stills, and anything that does not say its own rate
+MAX_FPS = 120
 
 MAX_COLOR_DIST = 441.7  # sqrt(3 * 255^2)
 
@@ -262,6 +268,10 @@ def _render_image(img, arr, keep):
 
 def render_frame(img, style, cols, rows, gamma=1.0, invert=False, key=None):
     arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    if isinstance(key, Cutout):
+        if style != "image":
+            raise ConvertError("only the image style can cut the background out")
+        return key(arr) or img.convert("RGB")
     keep = _keep_mask(arr, key)
     if style == "image":
         return _render_image(img, arr, keep)
@@ -298,6 +308,82 @@ def probe_video(path):
         return int(stream["width"]), int(stream["height"])
     except (ValueError, LookupError):
         raise ConvertError(f"could not read video {path!r}: {out.stderr.strip()}")
+
+
+def _tidy_fps(fps):
+    """29.97002997 -> 29.97, 30.0 -> 30, kept within what we can play."""
+    fps = round(min(max(fps, 1), MAX_FPS), 3)
+    return int(fps) if fps == int(fps) else fps
+
+
+def _ratio(text):
+    try:
+        num, _, den = str(text).partition("/")
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _delays(img):
+    """How long each frame of an animated image stays up, in ms. Browsers
+    and ffmpeg play a delay under 20 ms as 100; so do we."""
+    out = []
+    for i in range(getattr(img, "n_frames", 1)):
+        img.seek(i)
+        if img.format == "WEBP":
+            img.load()  # its timing is only known after decoding
+        ms = float(img.info.get("duration") or 0)
+        out.append(ms if ms >= 20 else 100.0)
+    return out
+
+
+def _delays_fps(delays):
+    """GIF delays come in steps of 10 ms, so 30 fps is stored as 30, 30, 40…:
+    average the ones around the usual delay. A frame held on purpose (the
+    last one, often) is not part of the rate."""
+    usual = sorted(delays)[len(delays) // 2]
+    near = [d for d in delays if abs(d - usual) <= 10]
+    fps = 1000 * len(near) / sum(near)
+    if min(near) != max(near) and abs(fps - round(fps)) < 0.007 * fps:
+        fps = round(fps)  # mixed delays: 29.83 was 30 before it was a GIF
+    return _tidy_fps(fps)
+
+
+def source_timing(path, is_video):
+    """-> (fps, seconds) of the source itself; (None, 0) for a still."""
+    if not is_video:
+        with Image.open(path) as img:
+            if getattr(img, "n_frames", 1) < 2:
+                return None, 0.0
+            delays = _delays(img)
+        return _delays_fps(delays), sum(delays) / 1000
+    if not shutil.which("ffprobe"):
+        raise ConvertError("ffmpeg/ffprobe not found — install ffmpeg")
+    out = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate,r_frame_rate:format=duration",
+            "-of", "json", path,
+        ],
+        capture_output=True, text=True,
+    )
+    try:
+        info = json.loads(out.stdout)
+        stream = info["streams"][0]
+    except (ValueError, LookupError):
+        raise ConvertError(f"could not read video {path!r}: {out.stderr.strip()}")
+    avg = _ratio(stream.get("avg_frame_rate"))
+    nominal = _ratio(stream.get("r_frame_rate"))
+    # the average is off by a hair on many files (29.87 for a 30 fps clip);
+    # far from it, the frame rate really varies and the average is the truth
+    if not avg or abs(avg - nominal) <= 0.02 * nominal:
+        avg = nominal or avg
+    try:
+        seconds = float(info.get("format", {}).get("duration"))
+    except (TypeError, ValueError):
+        seconds = 0.0
+    return _tidy_fps(avg or DEFAULT_FPS), seconds
 
 
 def video_frames(path, width, style, fps, crop, start=None, duration=None,
@@ -347,16 +433,42 @@ def video_frames(path, width, style, fps, crop, start=None, duration=None,
         raise ConvertError("ffmpeg produced no frames — is this a video file?")
 
 
-def image_frames(path, width, style, crop, gamma=1.0, invert=False, key=None):
-    """-> rendered frames from an image (animated GIFs: all frames)."""
+def _pick_frames(delays, fps, speed, max_frames):
+    """Which frame of an animated image is up at each tick of `fps`, so that
+    it lasts the same at any rate. At its own rate: every frame, once."""
+    base = _delays_fps(delays)
+    even = max(delays) - min(delays) <= 10
+    if even and speed == 1 and abs(fps - base) < 0.01:
+        return list(range(len(delays)))[:max_frames]
+    ends = np.cumsum(delays)
+    step = 1000 * speed / fps
+    count = min(max(1, round(ends[-1] / step)), max_frames)
+    ticks = (np.arange(count) + 0.5) * step
+    picks = np.searchsorted(ends, ticks, side="right")
+    return [int(i) for i in np.minimum(picks, len(delays) - 1)]
+
+
+def image_frames(path, width, style, crop, gamma=1.0, invert=False, key=None,
+                 fps=None, speed=1.0, max_frames=400, on_frame=None):
+    """-> rendered frames from an image. Animated GIFs are retimed to `fps`
+    (default: their own rate), like a video. `on_frame(count)` is called
+    after each one; returning False stops there."""
     img = Image.open(path)
     frames = []
-    try:
-        n = getattr(img, "n_frames", 1)
-    except Exception:
-        n = 1
-    for i in range(min(n, 400)):
-        if n > 1:
+    picks = [0]
+    if getattr(img, "n_frames", 1) > 1:
+        delays = _delays(img)
+        picks = _pick_frames(
+            delays, fps or _delays_fps(delays),
+            max(0.05, float(speed or 1.0)), max_frames,
+        )
+    last = None
+    for i in picks:
+        if i == last:
+            frames.append(frames[-1])
+            continue
+        last = i
+        if len(picks) > 1:
             img.seek(i)
         rgb = img.convert("RGB")
         x, y, cw, ch = crop_box(rgb.width, rgb.height, crop)
@@ -364,6 +476,8 @@ def image_frames(path, width, style, crop, gamma=1.0, invert=False, key=None):
         cols, rows, px_w, px_h = grid_size(cw, ch, width, style)
         rgb = rgb.resize((px_w, px_h), Image.LANCZOS)
         frames.append(render_frame(rgb, style, cols, rows, gamma, invert, key))
+        if on_frame and on_frame(len(frames)) is False:
+            break
     return frames
 
 

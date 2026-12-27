@@ -21,6 +21,8 @@ The rotation lives in ~/.config/motionfetch/greet.json:
     enabled  play anything at all
     pool     animations to pick from; empty = the whole library
     fetch    fastfetch beside the animation
+    lists    named pools to switch between: [{"name": …, "pool": […]}]
+    list     the name of the one in use; `pool` is always a copy of it
 
 Terminals without the kitty graphics protocol get nothing: a greeter that
 prints a still frame into every VS Code or IDE terminal would be noise.
@@ -65,12 +67,18 @@ WARM_AHEAD = 3     # upcoming animations --warm keeps rendered
 # Bumping this throws every cached render away — for raster.py changes.
 RENDER_VERSION = 1
 
+START_LISTS = 5    # how many there are, empty, before any is made
+
+
+class ListError(Exception):
+    pass
+
 
 # ── config ──
 
 
 def load_config():
-    cfg = dict(DEFAULTS)
+    cfg, data = dict(DEFAULTS), {}
     try:
         with open(CONFIG) as f:
             data = json.load(f)
@@ -80,14 +88,105 @@ def load_config():
         pass
     if not isinstance(cfg["pool"], list):
         cfg["pool"] = []
+    _load_lists(cfg, data if isinstance(data, dict) else {})
     return cfg
 
 
+def _load_lists(cfg, data):
+    lists, seen = [], set()
+    raw = data.get("lists")
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("pool"), list):
+            continue
+        name = str(item.get("name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            lists.append({"name": name, "pool": list(item["pool"])})
+    if not lists:
+        # from before there were lists: what was ticked becomes the first one
+        lists = [{"name": f"List {i + 1}", "pool": []}
+                 for i in range(START_LISTS)]
+        lists[0]["pool"] = list(cfg["pool"])
+    cfg["lists"] = lists
+    cfg["list"] = data.get("list") if data.get("list") in seen \
+        else lists[0]["name"]
+    cfg["pool"] = list(_list(cfg, cfg["list"])["pool"])
+
+
+def _list(cfg, name):
+    for item in cfg["lists"]:
+        if item["name"] == name:
+            return item
+    raise ListError(f"there is no list named {name!r}")
+
+
+def _new_name(cfg, name):
+    name = name.strip()
+    if not name:
+        raise ListError("a list needs a name")
+    if any(i["name"].lower() == name.lower() for i in cfg["lists"]):
+        raise ListError(f"there is already a list named {name!r}")
+    return name
+
+
+def _keep_pool(cfg):
+    """Edits are made on cfg["pool"]; put them back into the list in use."""
+    _list(cfg, cfg["list"])["pool"] = list(cfg["pool"])
+
+
+def use_list(cfg, name):
+    _keep_pool(cfg)
+    cfg["pool"] = list(_list(cfg, name)["pool"])
+    cfg["list"] = name
+
+
+def new_list(cfg, name):
+    """Make an empty list and use it."""
+    name = _new_name(cfg, name)
+    cfg["lists"].append({"name": name, "pool": []})
+    use_list(cfg, name)
+
+
+def rename_list(cfg, name, new):
+    item = _list(cfg, name)
+    if new.strip().lower() != name.lower():
+        _new_name(cfg, new)
+    elif not new.strip():
+        raise ListError("a list needs a name")
+    item["name"] = new.strip()
+    if cfg["list"] == name:
+        cfg["list"] = item["name"]
+
+
+def delete_list(cfg, name):
+    _keep_pool(cfg)
+    item = _list(cfg, name)
+    if len(cfg["lists"]) == 1:
+        raise ListError("the last list can't be deleted")
+    at = cfg["lists"].index(item)
+    cfg["lists"].remove(item)
+    if cfg["list"] == name:
+        cfg["list"] = cfg["lists"][max(0, at - 1)]["name"]
+        cfg["pool"] = list(_list(cfg, cfg["list"])["pool"])
+
+
+def animation_renamed(old, new):
+    """Keep a renamed animation in the lists it was in."""
+    cfg = load_config()
+    pools = [cfg["pool"]] + [item["pool"] for item in cfg["lists"]]
+    if any(old in pool for pool in pools):
+        for pool in pools:
+            pool[:] = [new if n == old else n for n in pool]
+        save_config(cfg)
+
+
 def save_config(cfg):
+    _keep_pool(cfg)
     os.makedirs(CONFIG_DIR, exist_ok=True)
     tmp = CONFIG + ".new"
     with open(tmp, "w") as f:
-        json.dump({k: cfg[k] for k in DEFAULTS}, f, indent=2)
+        json.dump({k: cfg[k] for k in (*DEFAULTS, "list", "lists")}, f,
+                  indent=2)
         f.write("\n")
     os.rename(tmp, CONFIG)
 
@@ -488,6 +587,7 @@ def status(cfg):
     missing = [n for n in pool if n not in names]
     print(f"greeting:  {'on' if cfg['enabled'] else 'off'}")
     print(f"fastfetch: {'beside it' if cfg['fetch'] else 'off'}")
+    print(f"list:      {cfg['list']}")
     if not pool:
         print(f"rotation:  the whole library in turn ({len(names)} animations)")
     elif len(pool) == 1:
@@ -516,6 +616,14 @@ def build_parser():
                    help="take out of the rotation")
     p.add_argument("--all", action="store_true",
                    help="rotation = the whole library")
+    p.add_argument("--list", metavar="LIST",
+                   help="put this list in the rotation; the options above "
+                        "then change that one")
+    p.add_argument("--lists", action="store_true", help="show every list")
+    p.add_argument("--new-list", metavar="LIST",
+                   help="make a list and use it (with --use to fill it)")
+    p.add_argument("--rename-list", nargs=2, metavar=("LIST", "NEW"))
+    p.add_argument("--delete-list", metavar="LIST")
     p.add_argument("--on", dest="enabled", action="store_true", default=None,
                    help="greet in new terminals")
     p.add_argument("--off", dest="enabled", action="store_false",
@@ -541,7 +649,8 @@ def main(argv=None):
 
     cfg = load_config()
     edits = args.all or args.use or args.add or args.remove \
-        or args.enabled is not None or args.fetch is not None
+        or args.enabled is not None or args.fetch is not None \
+        or args.list or args.new_list or args.rename_list or args.delete_list
     if edits:
         names = [m["name"] for m in library.list_all()]
         unknown = [n for n in (args.use or []) + (args.add or [])
@@ -549,6 +658,19 @@ def main(argv=None):
         if unknown:
             print(f"error: not in the library: {', '.join(unknown)} "
                   "(see `motionfetch list`)", file=sys.stderr)
+            return 1
+        try:
+            if args.delete_list:
+                delete_list(cfg, args.delete_list)
+            if args.rename_list:
+                rename_list(cfg, *args.rename_list)
+            if args.new_list:
+                new_list(cfg, args.new_list)
+            if args.list:
+                use_list(cfg, args.list)
+        except ListError as e:
+            print(f"error: {e} (see `motionfetch greet --lists`)",
+                  file=sys.stderr)
             return 1
         if args.all:
             cfg["pool"] = []
@@ -567,6 +689,12 @@ def main(argv=None):
             cfg["fetch"] = args.fetch
         save_config(cfg)
         status(cfg)
+        return 0
+    if args.lists:
+        for item in cfg["lists"]:
+            mark = "*" if item["name"] == cfg["list"] else " "
+            print(f"{mark} {item['name']}: "
+                  f"{', '.join(item['pool']) or '(empty: the whole library)'}")
         return 0
     if args.status:
         status(cfg)

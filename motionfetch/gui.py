@@ -17,7 +17,7 @@ import time
 
 from PIL import Image, ImageDraw
 from PySide6.QtCore import (
-    QEventLoop, QPoint, QProcess, QRect, QSettings, QSize, Qt, QThread,
+    QEventLoop, QLocale, QPoint, QProcess, QRect, QSettings, QSize, Qt, QThread,
     QTimer, Signal,
 )
 from PySide6.QtGui import (
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from . import (
     convert, dotscreen, export, generators, greet, library, links, player,
 )
+from .cutout import Cutout
 
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 
@@ -356,6 +357,7 @@ class CropView(QWidget):
         self._play = []            # scaled frames of the source, playing
         self._play_i = 0
         self._play_timer = QTimer(self)
+        self._play_timer.setTimerType(Qt.PreciseTimer)
         self._play_timer.timeout.connect(self._play_tick)
         self.setCursor(Qt.CrossCursor)
 
@@ -375,7 +377,7 @@ class CropView(QWidget):
         self._play.append(QPixmap.fromImage(image))
         if len(self._play) == 1:
             self._play_i = 0
-            self._play_timer.start(int(1000 / max(fps, 1)))
+            self._play_timer.start(round(1000 / max(fps, 1)))
 
     def _play_tick(self):
         if self._play:
@@ -561,13 +563,15 @@ class SourceLoader(QThread):
     """Streams a low-res copy of the source video so the crop view can
     play the original while you set things up."""
 
-    FPS = 12
+    SECONDS = 7.5  # of loop: plenty for a backdrop
+    MAX_FPS = 30   # and this is smooth enough for one
 
-    frame_ready = Signal(QImage, int)
+    frame_ready = Signal(QImage, float)
 
-    def __init__(self, path):
+    def __init__(self, path, fps):
         super().__init__()
         self.path = path
+        self.fps = min(fps, self.MAX_FPS)
         self.stopped = False
 
     def run(self):
@@ -579,21 +583,21 @@ class SourceLoader(QThread):
         h = max(2, round(src_h * w / src_w / 2) * 2)
         cmd = [
             "ffmpeg", "-v", "error", "-i", self.path,
-            "-vf", f"fps={self.FPS},scale={w}:{h}",
+            "-vf", f"fps={self.fps},scale={w}:{h}",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ]
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
         try:
-            for _ in range(90):  # ~7 s of loop is plenty for a backdrop
+            for _ in range(round(self.SECONDS * self.fps)):
                 if self.stopped:
                     break
                 buf = proc.stdout.read(w * h * 3)
                 if len(buf) < w * h * 3:
                     break
                 qimg = QImage(buf, w, h, w * 3, QImage.Format_RGB888).copy()
-                self.frame_ready.emit(qimg, self.FPS)
+                self.frame_ready.emit(qimg, self.fps)
                 time.sleep(0.002)
         finally:
             proc.stdout.close()
@@ -602,6 +606,11 @@ class SourceLoader(QThread):
 
 
 class ConvertWorker(QThread):
+    def _on_frame(self, count):
+        self.progress.emit(count)
+        time.sleep(0.002)  # keep the UI responsive (GIL)
+        return not self.stopped
+
     progress = Signal(int)
     done = Signal(list)
     failed = Signal(str)
@@ -632,7 +641,11 @@ class ConvertWorker(QThread):
                 frames = convert.image_frames(
                     p["path"], p["width"], p["style"], p["crop"],
                     gamma=p["gamma"], invert=p["invert"], key=p["key"],
+                    fps=p["fps"], speed=p["speed"],
+                    max_frames=p["max_frames"], on_frame=self._on_frame,
                 )
+            if self.stopped:
+                return
             if not frames:
                 raise convert.ConvertError("conversion produced no frames")
             convert.pad_frames(frames, p["width"])
@@ -686,10 +699,10 @@ class RenderWorker(QThread):
                     if isinstance(f, (bytes, bytearray)):
                         qimg.loadFromData(bytes(f))
                     else:
-                        rgb = f.convert("RGB")
+                        pic = f.convert("RGBA")  # a removed bg stays removed
                         qimg = QImage(
-                            rgb.tobytes(), rgb.width, rgb.height,
-                            rgb.width * 3, QImage.Format_RGB888,
+                            pic.tobytes(), pic.width, pic.height,
+                            pic.width * 4, QImage.Format_RGBA8888,
                         ).copy()
                     self.frame_ready.emit(
                         self.token,
@@ -722,6 +735,11 @@ class RenderWorker(QThread):
             pass  # a broken preview should never take the window down
 
 
+def preview_frames(fps):
+    """About 3 seconds, whatever the rate."""
+    return min(max(48, round(3.2 * fps)), 192)
+
+
 class AnimationView(QLabel):
     """Plays a converted animation. Rendering happens in a worker thread;
     while it runs the label just says so instead of blocking the window."""
@@ -736,13 +754,15 @@ class AnimationView(QLabel):
         self._token = 0
         self._workers = []
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
 
-    def show_frames(self, meta, frames, tint=None, font_size=12, limit=48):
+    def show_frames(self, meta, frames, tint=None, font_size=12, limit=None):
         self._token += 1
         self._timer.stop()
         self._pixmaps = []
         self._fps = max(meta.get("fps", 15), 1)
+        limit = limit or preview_frames(self._fps)
         self.setText("rendering preview…")
         # superseded workers would otherwise keep rendering frames nobody
         # will show; prune the finished ones here rather than from their own
@@ -765,7 +785,7 @@ class AnimationView(QLabel):
         if len(self._pixmaps) == 1:
             self._i = 0
             self.setPixmap(self._pixmaps[0])
-            self._timer.start(int(1000 / self._fps))
+            self._timer.start(round(1000 / self._fps))
 
     def stop(self):
         self._token += 1
@@ -797,6 +817,29 @@ def make_ppi_spin():
     spin.setSuffix(" dots per inch")
     spin.setToolTip("High = many tiny dots packed together, low = big dots")
     return spin
+
+
+class FpsSpin(QDoubleSpinBox):
+    """29.97 is written 29.97, and 30 just 30."""
+
+    def __init__(self):
+        super().__init__(minimum=1, maximum=convert.MAX_FPS, decimals=3,
+                         value=convert.DEFAULT_FPS)
+        self.setLocale(QLocale.c())
+
+    def textFromValue(self, value):
+        return f"{round(value, 3):.7g}"
+
+
+def parse_seconds(text):
+    """"12", "0:30" or "1:02:03" -> seconds; None when empty or unfinished."""
+    try:
+        total = 0.0
+        for part in text.strip().split(":"):
+            total = total * 60 + float(part)
+        return total
+    except ValueError:
+        return None
 
 
 def make_unlit_check():
@@ -854,7 +897,19 @@ class ConvertTab(QWidget):
         self.unlit_check = make_unlit_check()
         self.size_note = QLabel()
         self.size_note.setObjectName("sub")
-        self.fps_spin = QSpinBox(minimum=1, maximum=60, value=15)
+        self.fps_spin = FpsSpin()
+        self.base_fps = None  # the open file's own rate; None for a still
+        self.seconds = 0.0
+        self.base_btn = QPushButton("Base")
+        self.base_btn.setObjectName("ghost")
+        self.base_btn.setToolTip("Use the same fps as the video")
+        self.base_btn.clicked.connect(self.use_base_fps)
+        fps_row = QHBoxLayout()
+        fps_row.addWidget(self.fps_spin, 1)
+        fps_row.addWidget(self.base_btn)
+        self.fps_note = QLabel()
+        self.fps_note.setObjectName("sub")
+        self.fps_note.setWordWrap(True)
         self.speed_spin = QDoubleSpinBox(
             minimum=0.25, maximum=4.0, value=1.0, singleStep=0.25
         )
@@ -891,6 +946,20 @@ class ConvertTab(QWidget):
         bg_row.addWidget(pick_bg)
         bg_row.addWidget(clear_bg)
 
+        # the image style: only the background around the content
+        self.cut_check = QCheckBox("remove the background")
+        self.cut_check.setToolTip(
+            "Cuts out the plain background around the content and leaves\n"
+            "the content whole. The color is found by itself; use Pick if\n"
+            "it takes the wrong one."
+        )
+        self.inside_check = QCheckBox("also inside closed shapes")
+        self.inside_check.setToolTip(
+            "Off = a white character on white stays white inside.\n"
+            "On = that color goes everywhere."
+        )
+        self.cut_check.toggled.connect(self.on_cut)
+
         form_box = QGroupBox("Conversion")
         form = QFormLayout(form_box)
         form.addRow("name", self.name_edit)
@@ -905,16 +974,27 @@ class ConvertTab(QWidget):
         self.res_spin.valueChanged.connect(self.update_size_note)
         self.ppi_spin.valueChanged.connect(self.update_size_note)
         self.crop_view.changed.connect(self.update_size_note)
-        self.on_style(self.style_box.currentText())
-        form.addRow("fps", self.fps_spin)
+        form.addRow("fps", fps_row)
+        form.addRow("", self.fps_note)
         form.addRow("speed", self.speed_spin)
         form.addRow("start (s)", self.start_edit)
         form.addRow("duration (s)", self.dur_edit)
         form.addRow("max frames", self.frames_spin)
         form.addRow("gamma", self.gamma_spin)
-        form.addRow("remove bg", bg_row)
+        form.addRow("", self.cut_check)
+        form.addRow("", self.inside_check)
+        form.addRow("bg color", bg_row)
         form.addRow("bg tolerance", self.tol_spin)
         form.addRow("", self.invert_check)
+
+        self.on_style(self.style_box.currentText())
+        for signal in (
+            self.fps_spin.valueChanged, self.speed_spin.valueChanged,
+            self.frames_spin.valueChanged, self.start_edit.textChanged,
+            self.dur_edit.textChanged,
+        ):
+            signal.connect(self.update_fps_note)
+        self.update_fps_note()
 
         self.preview_btn = QPushButton("Preview")
         self.preview_btn.clicked.connect(lambda: self.convert(preview=True))
@@ -960,7 +1040,22 @@ class ConvertTab(QWidget):
         for w in (self.res_spin, self.ppi_spin, self.size_note,
                   self.unlit_check):
             self.form.setRowVisible(w, screen)
+        self.form.setRowVisible(self.cut_check, style == "image")
+        if style == "image" and self._bg_rgb:
+            self.cut_check.setChecked(True)  # a color was already picked
+        self.on_cut()
         self.update_size_note()
+
+    def cutting(self):
+        return self.style_box.currentText() == "image" \
+            and self.cut_check.isChecked()
+
+    def on_cut(self, *_):
+        self.form.setRowVisible(self.inside_check, self.cutting())
+        if self._bg_rgb and self.style_box.currentText() == "image" \
+                and not self.cut_check.isChecked():
+            self._bg_rgb = None  # unticked = nothing is removed
+        self.show_bg_color()
 
     def update_size_note(self):
         nx, ny = self.res_spin.value(), None
@@ -980,6 +1075,30 @@ class ConvertTab(QWidget):
             text = f"{nx}x{ny} dots, one every {p} px: {nx * p}x{ny * p} px"
         self.size_note.setText(text)
 
+    def use_base_fps(self):
+        if self.base_fps:
+            self.fps_spin.setValue(self.base_fps)
+
+    def update_fps_note(self):
+        """The button is only there to press when the fps is not the video's
+        own; the line below says when "max frames" would cut the end off."""
+        base, fps = self.base_fps, self.fps_spin.value()
+        self.base_btn.setText(f"Base: {base:g}" if base else "Base")
+        self.base_btn.setEnabled(bool(base) and abs(fps - base) > 0.0005)
+        text = ""
+        if base and self.seconds:
+            total = self.seconds
+            if os.path.splitext(self.path)[1].lower() in VIDEO_EXTS:
+                total -= parse_seconds(self.start_edit.text()) or 0
+                total = min(total, parse_seconds(self.dur_edit.text()) or total)
+            total /= self.speed_spin.value()
+            kept = self.frames_spin.value() / fps
+            if total - kept > 0.05:
+                text = (f"only the first {kept:.1f} s of {total:.1f}: "
+                        "raise max frames for the rest")
+        self.fps_note.setText(text)
+        self.form.setRowVisible(self.fps_note, bool(text))
+
     def show_logo_intro(self):
         """The M drawing itself in ascii, until a real preview replaces it."""
         try:
@@ -991,6 +1110,11 @@ class ConvertTab(QWidget):
 
     def set_bg_color(self, rgb):
         self._bg_rgb = tuple(rgb) if rgb else None
+        if self._bg_rgb and self.style_box.currentText() == "image":
+            self.cut_check.setChecked(True)
+        self.show_bg_color()
+
+    def show_bg_color(self):
         if self._bg_rgb:
             r, g, b = self._bg_rgb
             self.bg_swatch.setText(f"#{r:02x}{g:02x}{b:02x}")
@@ -1000,7 +1124,7 @@ class ConvertTab(QWidget):
                 " padding: 4px;"
             )
         else:
-            self.bg_swatch.setText(" none ")
+            self.bg_swatch.setText(" auto " if self.cutting() else " none ")
             self.bg_swatch.setStyleSheet("")
 
     def open_file(self):
@@ -1010,13 +1134,19 @@ class ConvertTab(QWidget):
 
     def load_path(self, path):
         """Open a source file — from the dialog or a drag-and-drop."""
+        video = os.path.splitext(path)[1].lower() in VIDEO_EXTS
         try:
             frame = grab_source_frame(path)
+            base_fps, seconds = convert.source_timing(path, video)
         except Exception as e:
             QMessageBox.warning(self, "motionfetch", str(e))
             return
         self.path = path
         self.path_label.setText(os.path.basename(path))
+        # every file starts at its own rate, whatever the last one was set to
+        self.base_fps, self.seconds = base_fps, seconds
+        self.fps_spin.setValue(base_fps or convert.DEFAULT_FPS)
+        self.update_fps_note()
         self.crop_view.set_image(frame)
         self.update_size_note()
         self.set_bg_color(None)
@@ -1026,14 +1156,29 @@ class ConvertTab(QWidget):
         )
         # play the original in the crop view while options are tweaked
         if self.loader:
+            # wait for it: dropping a QThread mid-run aborts the process
             self.loader.stopped = True
-        if os.path.splitext(path)[1].lower() in VIDEO_EXTS | {".gif"}:
-            self.loader = SourceLoader(path)
-            self.loader.frame_ready.connect(self.crop_view.add_play_frame)
+            self.loader.wait()
+        if video or os.path.splitext(path)[1].lower() == ".gif":
+            self.loader = SourceLoader(path, base_fps or convert.DEFAULT_FPS)
+            self.loader.frame_ready.connect(self.on_source_frame)
             self.loader.start()
+
+    def on_source_frame(self, image, fps):
+        # frames of the previous file may still be in the queue
+        if self.sender() is self.loader:
+            self.crop_view.add_play_frame(image, fps)
 
     def params(self, preview):
         ext = os.path.splitext(self.path)[1].lower()
+        key = None
+        if self.cutting():
+            key = Cutout(self._bg_rgb, self.tol_spin.value(),
+                         self.inside_check.isChecked())
+        elif self._bg_rgb:
+            key = (self._bg_rgb, self.tol_spin.value())
+        fps = round(self.fps_spin.value(), 3)
+        fps = int(fps) if fps == int(fps) else fps
         return {
             "path": self.path,
             "is_video": ext in VIDEO_EXTS,
@@ -1043,14 +1188,13 @@ class ConvertTab(QWidget):
             "ppi": self.ppi_spin.value(),
             "unlit": self.unlit_check.isChecked(),
             "style": self.style_box.currentText(),
-            "fps": self.fps_spin.value(),
+            "fps": fps,
             "speed": self.speed_spin.value(),
             "crop": self.crop_view.crop_dict(),
-            "key": (self._bg_rgb, self.tol_spin.value())
-            if self._bg_rgb else None,
+            "key": key,
             "start": self.start_edit.text().strip() or None,
             "duration": self.dur_edit.text().strip() or None,
-            "max_frames": min(64, self.frames_spin.value())
+            "max_frames": min(preview_frames(fps), self.frames_spin.value())
             if preview else self.frames_spin.value(),
             "gamma": self.gamma_spin.value(),
             "invert": self.invert_check.isChecked(),
@@ -1087,12 +1231,23 @@ class ConvertTab(QWidget):
         self.finish_worker()
         QMessageBox.warning(self, "motionfetch", msg)
 
+    def warn_no_background(self):
+        key = self.worker.p["key"]
+        if isinstance(key, Cutout) and not key.found:
+            QMessageBox.information(
+                self, "motionfetch",
+                "This has no plain background to remove, so it was left as "
+                "it is. If you do see one, press Pick… and click on it."
+            )
+
     def on_preview(self, frames):
         self.finish_worker()
+        self.warn_no_background()
         self.anim_view.show_frames(build_meta(frames, self.worker.p), frames)
 
     def on_save_ready(self, frames):
         self.finish_worker()
+        self.warn_no_background()
         params = self.worker.p
         name = self.name_edit.text().strip()
         try:
@@ -1150,6 +1305,26 @@ class LibraryTab(QWidget):
         # always that one, none = the whole library). Saved on every click.
         self.greet_cfg = greet.load_config()
         self.list.itemChanged.connect(self.on_check)
+        # Several of those: the ticks shown are the ones of the list in use
+        self.lists_box = QComboBox()
+        self.lists_box.setToolTip(
+            "The list in use: new terminals take turns with its animations.\n"
+            "The ticks below are the ones of this list."
+        )
+        self.lists_box.activated.connect(self.on_list)
+        lists_row = QHBoxLayout()
+        lists_row.addWidget(self.lists_box, 1)
+        for label, tip, slot in (
+            ("New", "A new, empty list", self.new_list),
+            ("Rename", "Rename this list", self.rename_list),
+            ("Delete", "Delete this list (not its animations)",
+             self.delete_list),
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("ghost")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            lists_row.addWidget(btn)
         self.greet_box = QGroupBox("New terminals")
         self.greet_on = QCheckBox("Play an animation when a terminal opens")
         self.greet_on.setChecked(self.greet_cfg["enabled"])
@@ -1175,6 +1350,8 @@ class LibraryTab(QWidget):
         gl.addWidget(try_btn)
 
         left = QVBoxLayout()
+        left.addWidget(QLabel("List in use"))
+        left.addLayout(lists_row)
         left.addWidget(self.list, 1)
         left.addWidget(self.greet_box)
         left.addWidget(gen_btn)
@@ -1250,6 +1427,58 @@ class LibraryTab(QWidget):
             self.on_select(self.list.currentItem())
         self.update_greet_note()
 
+    # ── lists ──
+
+    def on_list(self, index):
+        self.edit_lists(greet.use_list, self.greet_cfg["lists"][index]["name"])
+
+    def edit_lists(self, action, *args):
+        try:
+            action(self.greet_cfg, *args)
+        except greet.ListError as e:
+            QMessageBox.warning(self, "motionfetch", str(e))
+            return
+        self.save_greet()
+        pool = set(self.greet_cfg["pool"])
+        self.list.blockSignals(True)
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            item.setCheckState(
+                Qt.Checked if item.data(Qt.UserRole) in pool else Qt.Unchecked
+            )
+        self.list.blockSignals(False)
+
+    def new_list(self):
+        name, ok = QInputDialog.getText(self, "New list", "Name of the list:")
+        if ok:
+            self.edit_lists(greet.new_list, name)
+
+    def rename_list(self):
+        old = self.greet_cfg["list"]
+        name, ok = QInputDialog.getText(
+            self, "Rename list", "New name:", text=old
+        )
+        if ok:
+            self.edit_lists(greet.rename_list, old, name)
+
+    def delete_list(self):
+        name = self.greet_cfg["list"]
+        answer = QMessageBox.question(
+            self, "motionfetch",
+            f"Delete the list '{name}'? Its animations stay in the library."
+        )
+        if answer == QMessageBox.Yes:
+            self.edit_lists(greet.delete_list, name)
+
+    def show_lists(self):
+        names = {m["name"] for m in library.list_all()}
+        self.lists_box.clear()
+        for item in self.greet_cfg["lists"]:
+            count = len([n for n in item["pool"] if n in names])
+            self.lists_box.addItem(f"{item['name']}   ({count or 'empty'})")
+            if item["name"] == self.greet_cfg["list"]:
+                self.lists_box.setCurrentIndex(self.lists_box.count() - 1)
+
     def on_check(self, _item):
         pool = []
         for i in range(self.list.count()):
@@ -1267,6 +1496,7 @@ class LibraryTab(QWidget):
         self.update_greet_note()
 
     def update_greet_note(self):
+        self.show_lists()
         cfg = self.greet_cfg
         names = {m["name"] for m in library.list_all()}
         pool = [n for n in cfg["pool"] if n in names]

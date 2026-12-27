@@ -94,7 +94,7 @@ motionfetch                       # interactive browser of your library
 ## Converting videos and images
 
 ```bash
-motionfetch add clip.mp4 --name rain --width 48 --fps 15
+motionfetch add clip.mp4 --name rain --width 48
 motionfetch add clip.mp4 --style ascii --gamma 0.6      # tintable text look
 motionfetch add photo.png --style braille --invert
 motionfetch add clip.mp4 --start 12 --duration 6        # just that section
@@ -104,6 +104,11 @@ motionfetch add clip.mp4 --style dots \
 ```
 
 `add` shows a live preview and asks before saving; `--no-preview` skips that.
+
+The animation runs at **the same fps as the source**, GIFs included. `--fps 12`
+picks another rate: it still lasts the same, with fewer frames. In the GUI the
+fps box fills itself in, and the `Base` button next to it goes back to the
+video's own.
 
 ### Cropping
 
@@ -177,6 +182,20 @@ still be removed. In the `image` style the removed area becomes real
 transparency, so the terminal shows through; in `dot-screen` those dots are
 simply off.
 
+Color alone would hollow out a white character drawn on white, so the `image`
+style can do better: **remove the background** in the GUI, `--remove-bg` in
+the CLI. It finds the background by itself, removes only the part around the
+content, and smooths the edges:
+
+```bash
+motionfetch add cat.gif --style image --remove-bg
+motionfetch add cat.gif --style image --remove-bg --bg-color '#ffffff'
+motionfetch add cat.gif --style image --bg-inside    # closed gaps too
+```
+
+It works on plain backgrounds (drawings, a studio shot, a greenscreen), not on
+a detailed scene.
+
 Mono animations pick their tint from `$MOTIONFETCH_TINT`, then
 `~/.config/quickshell/colors.json` (matugen setups), then a default blue —
 or pass `--tint '#a6e3a1'` explicitly.
@@ -229,8 +248,17 @@ motionfetch greet --off                      # stop (the hook stays, does nothin
 motionfetch greet --status
 ```
 
-In the GUI it's the checkboxes in the Library tab: whatever is ticked is in
-the rotation (one ticked = always that one, none = everything), and the
+You can keep several lists and switch between them; the one in use is the one
+that takes turns. There are five to start with, and you can make more:
+
+```bash
+motionfetch greet --lists                          # what is in each one
+motionfetch greet --new-list calm --use logo donut # make one and use it
+motionfetch greet --list "List 1"                  # back to the first
+```
+
+In the GUI it's the checkboxes in the Library tab: the box above them picks
+the list, and whatever is ticked is in the rotation (one ticked = always that one, none = everything), and the
 "New terminals" box turns it on and off. They take turns in list order —
 each new terminal gets the next one, and it wraps around at the end — so
 opening a dozen terminals never shows the same one twice in a row.

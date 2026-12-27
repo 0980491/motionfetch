@@ -9,8 +9,10 @@ from rich.console import Console
 from rich.table import Table
 
 from . import (
-    __version__, ansi, convert, dotscreen, generators, library, links, player,
+    __version__, ansi, convert, dotscreen, generators, greet, library, links,
+    player,
 )
+from .cutout import Cutout
 
 console = Console(highlight=False)
 err_console = Console(stderr=True, style="bold red", highlight=False)
@@ -80,13 +82,20 @@ def cmd_add(args):
         if rgb is None:
             die(f"bad --bg-color {args.bg_color!r} (use #rrggbb)")
         key = (rgb, args.bg_tolerance)
+    if args.remove_bg or args.bg_inside:
+        if args.style != "image":
+            die("--remove-bg is for --style image; "
+                "the other styles take --bg-color")
+        key = Cutout(key and key[0], args.bg_tolerance, args.bg_inside)
+    base_fps, seconds = convert.source_timing(source, is_video)
+    fps = args.fps or base_fps or convert.DEFAULT_FPS
     screen = args.style == "dot-screen"
     width = args.resolution if screen else args.width
     with console.status(f"converting [bold]{source}[/] → [bold]{name}[/] …"):
         if is_video:
             frames = list(
                 convert.video_frames(
-                    source, width, args.style, args.fps, crop,
+                    source, width, args.style, fps, crop,
                     start=args.start, duration=args.duration,
                     max_frames=args.max_frames, gamma=args.gamma,
                     invert=args.invert, key=key, speed=args.speed,
@@ -96,10 +105,20 @@ def cmd_add(args):
             frames = convert.image_frames(
                 source, width, args.style, crop,
                 gamma=args.gamma, invert=args.invert, key=key,
+                fps=fps, speed=args.speed, max_frames=args.max_frames,
             )
     if not frames:
         die("conversion produced no frames")
     convert.pad_frames(frames, args.width)
+    if isinstance(key, Cutout) and not key.found:
+        console.print("[yellow]no plain background found[/], nothing was "
+                      "removed — name its color with --bg-color")
+    if base_fps and len(frames) >= args.max_frames:
+        console.print(
+            f"[yellow]stopped at {len(frames)} frames[/] "
+            f"({len(frames) / fps:.1f} s at {fps:g} fps) — "
+            "raise --max-frames if the video goes on"
+        )
 
     if screen:
         mode = dotscreen.MODE
@@ -119,14 +138,14 @@ def cmd_add(args):
     meta = {
         "mode": mode,
         "style": args.style,
-        "fps": args.fps,
+        "fps": fps,
         "width": args.width,
         "height": height,
         "source": os.path.basename(source),
     }
     if screen:
         meta = dotscreen.build_meta(
-            frames, args.fps, args.ppi, meta["source"],
+            frames, fps, args.ppi, meta["source"],
             unlit=not args.hide_unlit,
         )
 
@@ -142,13 +161,13 @@ def cmd_add(args):
                     shown, pngs = meta, encode_pngs(frames)
                 player.run_kitty_loop(
                     pngs, shown["width"], shown["height"],
-                    args.fps, clear=False,
+                    fps, clear=False,
                 )
             except RuntimeError as e:
                 console.print(f"[yellow]no preview:[/] {e}")
         else:
             blocks, height = player.frames_to_blocks(meta, frames, args.tint)
-            player.run_loop(blocks, height, args.fps, clear=False)
+            player.run_loop(blocks, height, fps, clear=False)
         try:
             answer = console.input(f"save as [bold]{name}[/]? \\[Y/n] ")
         except (EOFError, KeyboardInterrupt):
@@ -160,7 +179,8 @@ def cmd_add(args):
     library.save(name, frames, meta, overwrite=args.force)
     console.print(
         f"[green]saved[/] [bold]{name}[/] "
-        f"({len(frames)} frames, {meta['width']}x{meta['height']}, {args.style})"
+        f"({len(frames)} frames at {fps:g} fps, "
+        f"{meta['width']}x{meta['height']}, {args.style})"
     )
     console.print(
         f"  play it:            [bold]motionfetch play {name}[/]\n"
@@ -359,6 +379,7 @@ def cmd_remove(args):
 def cmd_rename(args):
     try:
         library.rename(args.old, args.new)
+        greet.animation_renamed(args.old, args.new)
     except library.LibraryError as e:
         die(e)
     console.print(f"renamed [bold]{args.old}[/] → [bold]{args.new}[/]")
@@ -397,8 +418,20 @@ def add_tint(p):
                    help="tint mono animations with this #rrggbb color")
 
 
+def fps_value(text):
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0
+    if not 1 <= value <= convert.MAX_FPS:
+        raise argparse.ArgumentTypeError(
+            f"must be between 1 and {convert.MAX_FPS}"
+        )
+    return int(value) if value == int(value) else value
+
+
 def add_playback(p):
-    p.add_argument("--fps", type=int, help="override stored frame rate")
+    p.add_argument("--fps", type=fps_value, help="override stored frame rate")
     p.add_argument("--secs", type=float, help="stop after this many seconds")
     p.add_argument("--no-clear", action="store_true",
                    help="draw at the cursor instead of clearing the screen")
@@ -433,7 +466,8 @@ def build_parser():
     a.add_argument("--hide-unlit", action="store_true",
                    help="dot-screen: leave out the dots that are off, so only "
                    "the lit part shows and not the rectangle around it")
-    a.add_argument("--fps", type=int, default=15, help="frames per second")
+    a.add_argument("--fps", type=fps_value,
+                   help="frames per second (default: the same as the source)")
     a.add_argument("--start", help="skip into the video (seconds or 0:30)")
     a.add_argument("--duration", help="how much of the video to take")
     a.add_argument("--max-frames", type=int, default=400)
@@ -452,6 +486,12 @@ def build_parser():
     a.add_argument("--bg-tolerance", type=float, default=15, metavar="PCT",
                    help="how far a pixel may drift from --bg-color and "
                    "still be removed (percent, default 15)")
+    a.add_argument("--remove-bg", action="store_true",
+                   help="image style: cut out the background around the "
+                   "content (its color is found by itself, or --bg-color) and "
+                   "keep that color inside the content")
+    a.add_argument("--bg-inside", action="store_true",
+                   help="like --remove-bg, but inside closed shapes too")
     a.add_argument("--speed", type=float, default=1.0,
                    help="retime the video: 2 = twice as fast, 0.5 = half")
     a.add_argument("--no-preview", action="store_true",
@@ -469,7 +509,7 @@ def build_parser():
     g.add_argument("--height", type=int, default=20)
     g.add_argument("--frames", type=int,
                    help="frames per loop (default: per animation)")
-    g.add_argument("--fps", type=int, default=15)
+    g.add_argument("--fps", type=fps_value, default=15)
     g.add_argument("-f", "--force", action="store_true")
     g.set_defaults(func=cmd_generate)
 
@@ -510,7 +550,7 @@ def build_parser():
     ex = sub.add_parser("export", help="render to a .gif or .png preview")
     ex.add_argument("name")
     ex.add_argument("out", help="output file (.gif or .png)")
-    ex.add_argument("--fps", type=int)
+    ex.add_argument("--fps", type=fps_value)
     ex.add_argument("--font-size", type=int, default=15)
     ex.add_argument("--max-frames", type=int)
     ex.add_argument("--fetch", action="store_true",

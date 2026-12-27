@@ -94,26 +94,41 @@ class _RawStdin:
         return False
 
 
+class _Ticker:
+    """Evenly spaced ticks. Sleeping a fixed time after each frame would add
+    the time spent drawing it, and play everything a little slow."""
+
+    def __init__(self, fps):
+        self.delay = 1 / max(fps, 1)
+        self.next = time.monotonic()
+
+    def left(self):
+        """Seconds until the next frame is due."""
+        now = time.monotonic()
+        # too slow a terminal: carry on from here instead of catching up
+        self.next = max(self.next + self.delay, now)
+        return self.next - now
+
+
 def run_loop(blocks, height, fps, secs=None, clear=True):
     """Draw blocks in a loop until a key, Ctrl+C, or `secs` elapses."""
     out = sys.stdout
     if not out.isatty():
         out.write(blocks[0])
         return
-    delay = 1 / max(fps, 1)
     limit = int(secs * fps) if secs else 0
     if clear:
         out.write(ansi.CLEAR_SCREEN)
     out.write(ansi.HIDE_CURSOR)
     try:
         with _RawStdin() as stdin:
-            n = 0
+            n, ticker = 0, _Ticker(fps)
             while True:
                 out.write(blocks[n % len(blocks)])
                 out.flush()
                 if limit and n >= limit - 1:
                     break
-                if stdin.key_pressed(delay):
+                if stdin.key_pressed(ticker.left()):
                     break
                 out.write(cursor_up(height))
                 n += 1
@@ -150,7 +165,6 @@ def run_kitty_loop(png_frames, cols, rows, fps, info_lines=None, gap=3,
     info_lines = info_lines or []
     height = max(rows, len(info_lines))
     off = (height - len(info_lines)) // 2
-    delay = 1 / max(fps, 1)
     limit = int(secs * fps) if secs else 0
     if once:
         png_frames = png_frames[:1]
@@ -188,7 +202,7 @@ def run_kitty_loop(png_frames, cols, rows, fps, info_lines=None, gap=3,
             ids = []  # keep the placement alive after exit
             return
         with _RawStdin() as stdin:
-            n, prev = 0, None
+            n, prev, ticker = 0, None, _Ticker(fps)
             while True:
                 cur = ids[n % len(ids)]
                 _kitty_cmd(
@@ -200,7 +214,7 @@ def run_kitty_loop(png_frames, cols, rows, fps, info_lines=None, gap=3,
                 out.flush()
                 if limit and n >= limit - 1:
                     break
-                if stdin.key_pressed(delay):
+                if stdin.key_pressed(ticker.left()):
                     break
                 n += 1
     except KeyboardInterrupt:

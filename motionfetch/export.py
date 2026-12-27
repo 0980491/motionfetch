@@ -183,6 +183,19 @@ def render_pixel_frame(png_bytes, meta, cell_w, cell_h):
     return img
 
 
+def gif_timing(count, fps):
+    """-> [(frame, ms)]. A GIF counts in steps of 10 ms, so a rate like 30 fps
+    is a mix of 30 and 40; and viewers slow down anything under 20 ms, so past
+    50 fps some frames are left out."""
+    rate = min(fps, 50)
+    shown = max(1, round(count * rate / fps))
+    marks = [round(100 * k / rate) * 10 for k in range(shown + 1)]
+    return [
+        (min(int(k * fps / rate), count - 1), marks[k + 1] - marks[k])
+        for k in range(shown)
+    ]
+
+
 def export(meta, frames, out_path, fps=None, font_size=15, tint=None,
            max_frames=None):
     font = find_font(
@@ -217,12 +230,14 @@ def export(meta, frames, out_path, fps=None, font_size=15, tint=None,
         images[0].save(out_path)
     elif ext == ".gif":
         fps = fps or meta.get("fps", 15)
+        timing = gif_timing(len(images), fps)
+        images = [images[i] for i, _ in timing]
         quantized = [im.quantize(colors=128, dither=Image.NONE) for im in images]
         quantized[0].save(
             out_path,
             save_all=True,
             append_images=quantized[1:],
-            duration=int(1000 / fps),
+            duration=[ms for _, ms in timing],
             loop=0,
             optimize=True,
         )
