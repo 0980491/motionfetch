@@ -4,7 +4,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from . import library, player
+from . import library
 
 console = Console(highlight=False)
 
@@ -79,13 +79,10 @@ def run():
                 args = build_parser().parse_args(["link", name])
                 args.func(args)
             else:
-                _, frames = library.load(name)
-                blocks, height = player.frames_to_blocks(meta, frames)
-                fit = player.check_fit(meta["width"], meta["height"])
-                if fit:
-                    console.print(f"[red]![/] {fit}")
-                    continue
-                player.run_loop(blocks, height, meta["fps"])
+                from .cli import build_parser
+
+                args = build_parser().parse_args(["play", name])
+                args.func(args)
         except SystemExit:
             pass
         except library.LibraryError as e:

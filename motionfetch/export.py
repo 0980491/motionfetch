@@ -11,7 +11,7 @@ import re
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import ansi
+from . import ansi, dotscreen
 
 _SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 
@@ -173,9 +173,13 @@ def render_pixel_frame(png_bytes, meta, cell_w, cell_h):
     for i, color in enumerate(DOTS):
         cx = 16 + i * 20
         draw.ellipse((cx - 6, bar // 2 - 6, cx + 6, bar // 2 + 6), fill=color)
-    pic = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    pic = pic.resize((meta["width"] * cell_w, meta["height"] * cell_h))
-    img.paste(pic, (pad, bar + pad))
+    pic = png_bytes if isinstance(png_bytes, Image.Image) \
+        else Image.open(io.BytesIO(png_bytes))
+    pic = pic.convert("RGBA")
+    size = (meta["width"] * cell_w, meta["height"] * cell_h)
+    if pic.size != size:
+        pic = pic.resize(size)
+    img.paste(pic, (pad, bar + pad), pic)  # see-through parts show BG
     return img
 
 
@@ -193,7 +197,15 @@ def export(meta, frames, out_path, fps=None, font_size=15, tint=None,
     if os.path.splitext(out_path)[1].lower() == ".png":
         frames = frames[:1]
 
-    if meta.get("mode") == "image":
+    if meta.get("mode") == dotscreen.MODE:
+        meta = dotscreen.layout(meta, cell_w, cell_h)
+        images = [
+            render_pixel_frame(
+                dotscreen.draw(f, meta, cell_w, cell_h), meta, cell_w, cell_h
+            )
+            for f in frames
+        ]
+    elif meta.get("mode") == "image":
         images = [render_pixel_frame(f, meta, cell_w, cell_h) for f in frames]
     else:
         images = [

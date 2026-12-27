@@ -9,6 +9,8 @@ numpy. Styles:
     ascii    luminance ramp, plain text — tintable like the fastfetch donut
     braille  2x4 dot cells, plain text — highest detail, tintable
     image    the real pixels, drawn by the kitty graphics protocol
+    dot-screen  a screen made of round dots, some lit and some not, also
+             through the kitty protocol (dotscreen.py)
 
 A background color can be keyed out (`key=(rgb, tolerance%)`): matching
 pixels become empty cells — or true transparency in the image style.
@@ -24,11 +26,13 @@ import subprocess
 import numpy as np
 from PIL import Image
 
+from . import dotscreen
 from .ansi import RESET, bg, fg
 
 RAMP = " .:-=+*#%@"
 
-STYLES = ("blocks", "dots", "ascii", "ascii-color", "braille", "image")
+STYLES = ("blocks", "dots", "ascii", "ascii-color", "braille", "image",
+          "dot-screen")
 
 # Bayer 4x4 matrix for ordered dithering: braille/dots are 1-bit, and a
 # fixed threshold turns most footage into an all-on or all-off screen.
@@ -75,7 +79,8 @@ def crop_box(w, h, crop):
 
 
 def grid_size(src_w, src_h, width, style):
-    """-> (cols, rows, px_w, px_h) for the given char width."""
+    """-> (cols, rows, px_w, px_h) for the given char width (for
+    dot-screen: the given number of dots across)."""
     aspect = src_h / src_w
     cols = width
     if style in ("braille", "dots"):
@@ -93,6 +98,10 @@ def grid_size(src_w, src_h, width, style):
         rows = max(1, round(cols * aspect * 0.5))
         px_w = min(cols * 10, 800)
         px_h = max(1, round(px_w * aspect))
+    elif style == "dot-screen":
+        # one pixel per dot; the cells depend on the terminal (dotscreen.py)
+        px_w = cols
+        px_h = rows = max(1, round(cols * aspect))
     else:  # ascii
         px_w = cols
         rows = max(1, round(cols * aspect * 0.5))
@@ -256,6 +265,8 @@ def render_frame(img, style, cols, rows, gamma=1.0, invert=False, key=None):
     keep = _keep_mask(arr, key)
     if style == "image":
         return _render_image(img, arr, keep)
+    if style == "dot-screen":
+        return dotscreen.to_grid(arr, keep, gamma, invert)
     if style == "blocks":
         return _render_blocks(arr, cols, rows, keep)
     if style == "dots":
@@ -362,7 +373,7 @@ def pad_frames(frames, cols):
     from .ansi import visible_len
 
     if frames and not isinstance(frames[0], list):
-        return frames  # image style: PIL frames, nothing to pad
+        return frames  # image and dot-screen: PIL frames, nothing to pad
 
     for frame in frames:
         for i, line in enumerate(frame):

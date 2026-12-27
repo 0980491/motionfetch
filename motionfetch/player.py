@@ -144,7 +144,7 @@ def run_kitty_loop(png_frames, cols, rows, fps, info_lines=None, gap=3,
         return
     if not kitty_graphics_supported():
         raise RuntimeError(
-            "the 'image' style needs a terminal with the kitty graphics "
+            "this style needs a terminal with the kitty graphics "
             "protocol (kitty, ghostty) — or re-convert with --style blocks"
         )
     info_lines = info_lines or []
@@ -219,7 +219,8 @@ def check_fit(width, height):
     if width > cols or height + 1 > rows:
         return (
             f"needs {width}x{height + 1}, terminal is {cols}x{rows} — "
-            "widen the window or re-convert with a smaller --width"
+            "widen the window or re-convert with a smaller --width "
+            "(--resolution for dot-screen)"
         )
     return None
 

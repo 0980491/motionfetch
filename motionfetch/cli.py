@@ -2,12 +2,15 @@
 
 import argparse
 import os
+import shutil
 import sys
 
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, ansi, convert, generators, library, links, player
+from . import (
+    __version__, ansi, convert, dotscreen, generators, library, links, player,
+)
 
 console = Console(highlight=False)
 err_console = Console(stderr=True, style="bold red", highlight=False)
@@ -30,6 +33,17 @@ def encode_pngs(frames):
         img.save(buf, "PNG")
         out.append(buf.getvalue())
     return out
+
+
+def as_shown(meta, frames, beside=0):
+    """A dot-screen drawn for this terminal, leaving `beside` columns free;
+    everything else as it is."""
+    if meta.get("mode") != dotscreen.MODE:
+        return meta, frames
+    cols, rows = shutil.get_terminal_size()
+    return dotscreen.as_image(
+        meta, frames, max_cols=max(cols - beside, 1), max_rows=rows - 1
+    )
 
 
 def crop_dict(args):
@@ -66,11 +80,13 @@ def cmd_add(args):
         if rgb is None:
             die(f"bad --bg-color {args.bg_color!r} (use #rrggbb)")
         key = (rgb, args.bg_tolerance)
+    screen = args.style == "dot-screen"
+    width = args.resolution if screen else args.width
     with console.status(f"converting [bold]{source}[/] → [bold]{name}[/] …"):
         if is_video:
             frames = list(
                 convert.video_frames(
-                    source, args.width, args.style, args.fps, crop,
+                    source, width, args.style, args.fps, crop,
                     start=args.start, duration=args.duration,
                     max_frames=args.max_frames, gamma=args.gamma,
                     invert=args.invert, key=key, speed=args.speed,
@@ -78,14 +94,17 @@ def cmd_add(args):
             )
         else:
             frames = convert.image_frames(
-                source, args.width, args.style, crop,
+                source, width, args.style, crop,
                 gamma=args.gamma, invert=args.invert, key=key,
             )
     if not frames:
         die("conversion produced no frames")
     convert.pad_frames(frames, args.width)
 
-    if args.style == "image":
+    if screen:
+        mode = dotscreen.MODE
+        height = 0
+    elif args.style == "image":
         mode = "image"
         # rows from the actual aspect of the converted frames
         height = max(
@@ -105,15 +124,24 @@ def cmd_add(args):
         "height": height,
         "source": os.path.basename(source),
     }
+    if screen:
+        meta = dotscreen.build_meta(
+            frames, args.fps, args.ppi, meta["source"],
+            unlit=not args.hide_unlit,
+        )
 
     if not args.no_preview and sys.stdout.isatty():
         console.print(
             f"[dim]previewing {len(frames)} frames — press any key to stop[/]"
         )
-        if args.style == "image":
+        if args.style in ("image", "dot-screen"):
             try:
+                if screen:
+                    shown, pngs = as_shown(meta, frames)
+                else:
+                    shown, pngs = meta, encode_pngs(frames)
                 player.run_kitty_loop(
-                    encode_pngs(frames), meta["width"], meta["height"],
+                    pngs, shown["width"], shown["height"],
                     args.fps, clear=False,
                 )
             except RuntimeError as e:
@@ -203,7 +231,7 @@ def load_or_die(name):
 
 
 def cmd_play(args):
-    meta, frames = load_or_die(args.name)
+    meta, frames = as_shown(*load_or_die(args.name))
     problem = player.check_fit(meta["width"], meta["height"])
     if problem:
         die(problem)
@@ -230,6 +258,7 @@ def cmd_fetch(args):
         info, info_w = player.fetch_info(args.cmd)
     except RuntimeError as e:
         die(e)
+    meta, frames = as_shown(meta, frames, beside=args.gap + info_w)
     if meta.get("mode") == "image":
         problem = player.check_fit(
             meta["width"] + args.gap + info_w,
@@ -295,8 +324,8 @@ def cmd_export(args):
     from . import export
 
     meta, frames = load_or_die(args.name)
-    if args.fetch and meta.get("mode") == "image":
-        die("--fetch export is not supported for the image style yet")
+    if args.fetch and meta.get("mode") in ("image", dotscreen.MODE):
+        die("--fetch export is not supported for this style yet")
     if args.fetch:
         try:
             info, info_w = player.fetch_info(args.cmd)
@@ -340,10 +369,27 @@ def cmd_info(args):
     for key in ("name", "style", "mode", "fps", "frames", "source"):
         console.print(f"[bold]{key:8}[/] {meta.get(key)}")
     console.print(f"[bold]{'size':8}[/] {meta['width']}x{meta['height']} cells")
+    if meta.get("mode") == dotscreen.MODE:
+        nx, ny = meta["resolution"]
+        console.print(f"[bold]{'dots':8}[/] {nx}x{ny} at {meta['ppi']} ppi"
+                      f"{'' if meta.get('unlit', True) else ', unlit hidden'}")
     console.print(f"[bold]{'path':8}[/] {library.anim_dir(meta['name'])}")
 
 
 # ── parser ──
+
+
+def in_range(limits):
+    lo, hi = limits[:2]
+
+    def parse(text):
+        n = int(text)
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(f"must be {lo} to {hi}")
+        return n
+
+    parse.__name__ = "number"
+    return parse
 
 
 def add_tint(p):
@@ -376,6 +422,17 @@ def build_parser():
                    help="width in terminal columns (default 48)")
     a.add_argument("--style", choices=convert.STYLES, default="blocks",
                    help="blocks = color pixels, ascii/braille = tintable text")
+    a.add_argument("--resolution", type=in_range(dotscreen.RESOLUTION),
+                   default=dotscreen.RESOLUTION[2], metavar="DOTS",
+                   help="dot-screen: dots across, %d to %d (default %d)"
+                   % dotscreen.RESOLUTION)
+    a.add_argument("--ppi", type=in_range(dotscreen.PPI),
+                   default=dotscreen.PPI[2],
+                   help="dot-screen: dots per inch, %d to %d (default %d); "
+                   "high = many tiny dots, low = big ones" % dotscreen.PPI)
+    a.add_argument("--hide-unlit", action="store_true",
+                   help="dot-screen: leave out the dots that are off, so only "
+                   "the lit part shows and not the rectangle around it")
     a.add_argument("--fps", type=int, default=15, help="frames per second")
     a.add_argument("--start", help="skip into the video (seconds or 0:30)")
     a.add_argument("--duration", help="how much of the video to take")

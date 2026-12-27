@@ -30,7 +30,9 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from . import convert, export, generators, greet, library, links, player
+from . import (
+    convert, dotscreen, export, generators, greet, library, links, player,
+)
 
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 
@@ -305,6 +307,11 @@ def grab_source_frame(path):
 
 def build_meta(frames, params):
     style = params["style"]
+    if style == "dot-screen":
+        return dotscreen.build_meta(
+            frames, params["fps"], params["ppi"],
+            os.path.basename(params["path"]), unlit=params["unlit"],
+        )
     if style == "image":
         first = frames[0]
         return {
@@ -654,7 +661,24 @@ class RenderWorker(QThread):
     def run(self):
         meta = self.meta
         try:
-            if meta.get("mode") == "image":
+            if meta.get("mode") == dotscreen.MODE:
+                # at its real size, so the density can be judged; only a
+                # screen too big for the preview is scaled down
+                meta = dotscreen.layout(meta)
+                for f in self.frames:
+                    if self.stopped:
+                        return
+                    pic = dotscreen.draw(f, meta)
+                    qimg = QImage(
+                        pic.tobytes(), pic.width, pic.height,
+                        pic.width * 4, QImage.Format_RGBA8888,
+                    ).copy()
+                    if qimg.width() > 560 or qimg.height() > 380:
+                        qimg = qimg.scaled(560, 380, Qt.KeepAspectRatio,
+                                           Qt.SmoothTransformation)
+                    self.frame_ready.emit(self.token, qimg)
+                    time.sleep(0.001)
+            elif meta.get("mode") == "image":
                 for f in self.frames:
                     if self.stopped:
                         return
@@ -767,6 +791,24 @@ class AnimationView(QLabel):
         self.setPixmap(self._pixmaps[self._i])
 
 
+def make_ppi_spin():
+    lo, hi, default = dotscreen.PPI
+    spin = QSpinBox(minimum=lo, maximum=hi, value=default, singleStep=4)
+    spin.setSuffix(" dots per inch")
+    spin.setToolTip("High = many tiny dots packed together, low = big dots")
+    return spin
+
+
+def make_unlit_check():
+    box = QCheckBox("show the unlit dots")
+    box.setChecked(True)
+    box.setToolTip(
+        "Off = only what lights up, without the rectangle around it.\n"
+        "If the background of the video is not black, remove it by color too."
+    )
+    return box
+
+
 class ConvertTab(QWidget):
     saved = Signal(str)
 
@@ -798,9 +840,20 @@ class ConvertTab(QWidget):
             "blocks: color pixels from characters\n"
             "dots: dense colored dot-matrix, like a small OLED screen\n"
             "ascii / braille: text, tinted with your theme\n"
-            "image: the real untouched pixels (kitty terminal)"
+            "image: the real untouched pixels (kitty terminal)\n"
+            "dot-screen: a screen made of round dots (kitty terminal)"
         )
         self.width_spin = QSpinBox(minimum=16, maximum=200, value=48)
+        lo, hi, default = dotscreen.RESOLUTION
+        self.res_spin = QSpinBox(
+            minimum=lo, maximum=hi, value=default, singleStep=8
+        )
+        self.res_spin.setSuffix(" dots across")
+        self.res_spin.setToolTip("How many dots the picture is made of")
+        self.ppi_spin = make_ppi_spin()
+        self.unlit_check = make_unlit_check()
+        self.size_note = QLabel()
+        self.size_note.setObjectName("sub")
         self.fps_spin = QSpinBox(minimum=1, maximum=60, value=15)
         self.speed_spin = QDoubleSpinBox(
             minimum=0.25, maximum=4.0, value=1.0, singleStep=0.25
@@ -812,7 +865,7 @@ class ConvertTab(QWidget):
         self.gamma_spin = QDoubleSpinBox(
             minimum=0.2, maximum=3.0, value=1.0, singleStep=0.1
         )
-        self.invert_check = QCheckBox("invert (ascii/braille/dots)")
+        self.invert_check = QCheckBox("invert (text and dot styles)")
         # line edits accept drops by default and would paste the path as
         # text; let every drop reach the window's handler instead
         for edit in (self.name_edit, self.start_edit, self.dur_edit):
@@ -843,6 +896,16 @@ class ConvertTab(QWidget):
         form.addRow("name", self.name_edit)
         form.addRow("style", self.style_box)
         form.addRow("width (cols)", self.width_spin)
+        form.addRow("resolution", self.res_spin)
+        form.addRow("PPI", self.ppi_spin)
+        form.addRow("", self.size_note)
+        form.addRow("", self.unlit_check)
+        self.form = form
+        self.style_box.currentTextChanged.connect(self.on_style)
+        self.res_spin.valueChanged.connect(self.update_size_note)
+        self.ppi_spin.valueChanged.connect(self.update_size_note)
+        self.crop_view.changed.connect(self.update_size_note)
+        self.on_style(self.style_box.currentText())
         form.addRow("fps", self.fps_spin)
         form.addRow("speed", self.speed_spin)
         form.addRow("start (s)", self.start_edit)
@@ -890,6 +953,33 @@ class ConvertTab(QWidget):
 
         self.show_logo_intro()
 
+    def on_style(self, style):
+        """A dot-screen is measured in dots, everything else in columns."""
+        screen = style == "dot-screen"
+        self.form.setRowVisible(self.width_spin, not screen)
+        for w in (self.res_spin, self.ppi_spin, self.size_note,
+                  self.unlit_check):
+            self.form.setRowVisible(w, screen)
+        self.update_size_note()
+
+    def update_size_note(self):
+        nx, ny = self.res_spin.value(), None
+        if self.path:
+            src = self.crop_view._src
+            try:
+                _, _, w, h = convert.crop_box(
+                    src.width(), src.height(), self.crop_view.crop_dict()
+                )
+                ny = convert.grid_size(w, h, nx, "dot-screen")[3]
+            except convert.ConvertError:
+                pass
+        meta = {"resolution": (nx, ny or 1), "ppi": self.ppi_spin.value()}
+        p = dotscreen.pitch(meta)
+        text = f"a dot every {p} px: {nx * p} px wide"
+        if ny:
+            text = f"{nx}x{ny} dots, one every {p} px: {nx * p}x{ny * p} px"
+        self.size_note.setText(text)
+
     def show_logo_intro(self):
         """The M drawing itself in ascii, until a real preview replaces it."""
         try:
@@ -928,6 +1018,7 @@ class ConvertTab(QWidget):
         self.path = path
         self.path_label.setText(os.path.basename(path))
         self.crop_view.set_image(frame)
+        self.update_size_note()
         self.set_bg_color(None)
         base = os.path.splitext(os.path.basename(path))[0]
         self.name_edit.setText(
@@ -946,7 +1037,11 @@ class ConvertTab(QWidget):
         return {
             "path": self.path,
             "is_video": ext in VIDEO_EXTS,
-            "width": self.width_spin.value(),
+            "width": self.res_spin.value()
+            if self.style_box.currentText() == "dot-screen"
+            else self.width_spin.value(),
+            "ppi": self.ppi_spin.value(),
+            "unlit": self.unlit_check.isChecked(),
             "style": self.style_box.currentText(),
             "fps": self.fps_spin.value(),
             "speed": self.speed_spin.value(),
@@ -1087,6 +1182,22 @@ class LibraryTab(QWidget):
         right = QVBoxLayout()
         right.addWidget(self.anim_view, 1)
         right.addWidget(self.meta_label)
+        # only for a dot-screen: its dots are drawn when it plays, so their
+        # density and the unlit ones can change without converting again
+        self.ppi_row = QWidget()
+        ppi_lay = QHBoxLayout(self.ppi_row)
+        ppi_lay.setContentsMargins(0, 0, 0, 0)
+        self.ppi_spin = make_ppi_spin()
+        self.ppi_spin.setKeyboardTracking(False)
+        self.ppi_spin.valueChanged.connect(self.on_ppi)
+        ppi_lay.addWidget(QLabel("PPI"))
+        ppi_lay.addWidget(self.ppi_spin)
+        self.unlit_check = make_unlit_check()
+        self.unlit_check.toggled.connect(self.on_unlit)
+        ppi_lay.addWidget(self.unlit_check)
+        ppi_lay.addStretch(1)
+        self.ppi_row.hide()
+        right.addWidget(self.ppi_row)
         btns = QHBoxLayout()
         for b in (link_btn, self.copy_btn, export_btn, del_btn):
             btns.addWidget(b)
@@ -1134,6 +1245,9 @@ class LibraryTab(QWidget):
         self.list.blockSignals(False)
         if select is None and self.list.count() and not self.list.currentItem():
             self.list.setCurrentRow(0)
+        elif select is not None:
+            # selected with the signals blocked: show it now
+            self.on_select(self.list.currentItem())
         self.update_greet_note()
 
     def on_check(self, _item):
@@ -1186,6 +1300,7 @@ class LibraryTab(QWidget):
         if not item:
             self.anim_view.stop()
             self.meta_label.clear()
+            self.ppi_row.hide()
             return
         name = item.data(Qt.UserRole)
         try:
@@ -1194,15 +1309,47 @@ class LibraryTab(QWidget):
             self.meta_label.setText(str(e))
             return
         self.anim_view.show_frames(meta, frames, font_size=10)
-        note = ""
-        if meta.get("mode") == "image":
+        note = dots = ""
+        screen = meta.get("mode") == dotscreen.MODE
+        if screen or meta.get("mode") == "image":
             note = " (needs a kitty-protocol terminal)"
+        self.ppi_row.setVisible(screen)
+        if screen:
+            nx, ny = meta["resolution"]
+            dots = f"{nx}x{ny} dots at {meta['ppi']} ppi, "
+            self.ppi_spin.blockSignals(True)
+            self.ppi_spin.setValue(meta["ppi"])
+            self.ppi_spin.blockSignals(False)
+            self.unlit_check.blockSignals(True)
+            self.unlit_check.setChecked(meta.get("unlit", True))
+            self.unlit_check.blockSignals(False)
         self.meta_label.setText(
             f"<b>{name}</b> — {meta.get('style')}, {meta['frames']} frames, "
-            f"{meta['width']}x{meta['height']} cells, {meta['fps']} fps, "
+            f"{dots}{meta['width']}x{meta['height']} cells, "
+            f"{meta['fps']} fps, "
             f"from {meta.get('source')}<br>"
             f"terminal: <code>motionfetch fetch {name}</code>{note}"
         )
+
+    def on_ppi(self, ppi):
+        self.change_screen(ppi=ppi)
+
+    def on_unlit(self, unlit):
+        self.change_screen(unlit=unlit)
+
+    def change_screen(self, **changes):
+        name = self.current_name()
+        if not name:
+            return
+        try:
+            meta, _ = library.load(name)
+            size = dotscreen.layout(dict(meta, **changes))
+            library.update_meta(name, **changes, width=size["width"],
+                                height=size["height"], pitch=size["pitch"])
+        except (library.LibraryError, OSError) as e:
+            QMessageBox.warning(self, "motionfetch", str(e))
+            return
+        self.refresh(select=name)
 
     def generate(self):
         kinds = sorted(generators.GENERATORS)

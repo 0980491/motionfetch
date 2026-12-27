@@ -16,11 +16,13 @@ right — and redraws the block in place. Any keypress (or Ctrl+C) stops it.
 - **GUI or CLI**: a Qt interface (`motionfetch gui`) where cropping is
   dragging a box over the video and the preview plays live — or do it all
   with flags from the terminal.
-- **Five looks**: truecolor pixel `blocks`; `dots`, a dense colored
+- **Six looks**: truecolor pixel `blocks`; `dots`, a dense colored
   dot-matrix like a tiny OLED screen; classic `ascii` ramp; high-detail
   `braille` (ordered dithering, tinted with your theme's accent at play time)
   — or `image`, the real untouched pixels, drawn with the kitty graphics
-  protocol for terminals that support it (kitty, ghostty).
+  protocol for terminals that support it (kitty, ghostty); and `dot-screen`,
+  the video on a small screen made of round dots, with the resolution and the
+  PPI you choose.
 - **Background removal**: pick the background color (an eyedropper in the
   GUI, `--bg-color` in the CLI) and it disappears — empty cells in the text
   styles, true transparency in `image`.
@@ -123,6 +125,7 @@ motionfetch add clip.mp4 --crop-left 10% --crop-right 10%
 | `ascii-color` | truecolor characters | colorful sources with a retro look |
 | `braille` | mono, tinted at play time | line art, high detail |
 | `image` | the real pixels, not characters | kitty/ghostty terminals only |
+| `dot-screen` | truecolor round dots, lit or faint | kitty/ghostty terminals only |
 
 The same video across styles:
 
@@ -138,6 +141,31 @@ The same video across styles:
 | --- | --- |
 | ![image](screenshots/video-image.gif) | |
 
+### A screen made of dots
+
+`dot-screen` turns the video into a grid of round dots. Every dot is always
+there; the video decides which ones light up and in what color, and the rest
+stay faintly visible, like the unlit part of a real dot-matrix display. It has
+two settings of its own, per animation:
+
+```bash
+motionfetch add clip.mp4 --style dot-screen --resolution 48 --ppi 12    # few, big dots
+motionfetch add clip.mp4 --style dot-screen --resolution 160 --ppi 32   # many, tiny dots
+```
+
+- `--resolution` is how many dots it has across (16 to 320, default 96): how
+  much detail the picture keeps.
+- `--ppi` is how tightly they are packed (4 to 48, default 24): high makes the
+  dots tiny, low makes them big. The size on screen is resolution / PPI.
+- `--hide-unlit` leaves out the dots that are off: only the subject shows, made
+  of dots, without the rectangle around it. Dark parts of the video are off on
+  their own; for any other background, add `--bg-color`.
+
+Only the grid is stored; the dots are drawn at your terminal's own pixel size
+when it plays, so they are round and sharp at any font size. That also means
+the PPI and the unlit dots of a saved animation can be changed later, in the
+GUI's Library tab, without converting it again. If it does not fit the window, the dots shrink.
+
 ### Removing the background
 
 `ascii` and friends drop dark pixels on their own, but that only works when
@@ -146,7 +174,8 @@ background, key it out by color: in the GUI press **Pick…** and click the
 background on the image; in the CLI pass `--bg-color '#rrggbb'`.
 `--bg-tolerance` controls how far a pixel may drift from that color and
 still be removed. In the `image` style the removed area becomes real
-transparency, so the terminal shows through.
+transparency, so the terminal shows through; in `dot-screen` those dots are
+simply off.
 
 Mono animations pick their tint from `$MOTIONFETCH_TINT`, then
 `~/.config/quickshell/colors.json` (matugen setups), then a default blue —
@@ -238,7 +267,7 @@ motionfetch export donut hero.gif --fetch    # composed beside fastfetch
   per-pixel math (luminance, dithering, color keying) is vectorized numpy.
 - `blocks` prints `▀` with a truecolor foreground/background per half-cell —
   two pixels per character.
-- Frames are stored as plain text files in
+- Frames are stored as plain text files (PNGs for `image` and `dot-screen`) in
   `~/.local/share/motionfetch/<name>/`, every line padded to the same width,
   so playback is just *print block, cursor up, print next block*.
 - `fetch` captures `fastfetch --logo none --pipe false`, measures the box with
@@ -250,6 +279,8 @@ motionfetch export donut hero.gif --fetch    # composed beside fastfetch
 The "M" in the app icon and splash animation is the
 [Letter M Logo](https://logowik.com/letter-m-logo-vector-30824.html) from
 logowik.com, rendered as ASCII by motionfetch itself.
+
+Part of this code was made with AI.
 
 ## License
 

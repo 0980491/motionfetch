@@ -19,7 +19,7 @@ import shutil
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import ansi, export
+from . import ansi, dotscreen, export
 
 SUPERSAMPLE = 4
 
@@ -133,6 +133,9 @@ def render_frame(lines, meta, atlas, base_fg):
 def render(meta, frames, cw, ch, tint, out_dir):
     """Write frames/NNNN.png into out_dir, atomically (a `done` marker last,
     and the whole directory renamed into place)."""
+    screen = meta.get("mode") == dotscreen.MODE
+    if screen:
+        meta = dotscreen.layout(meta, cw, ch)
     base_fg = ansi.parse_hex(tint) if tint else None
     base_fg = base_fg or export.FG
     atlas = Atlas(cw, ch)
@@ -143,7 +146,8 @@ def render(meta, frames, cw, ch, tint, out_dir):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     for i, lines in enumerate(frames):
-        img = render_frame(lines, meta, atlas, base_fg)
+        img = dotscreen.draw(lines, meta, cw, ch) if screen \
+            else render_frame(lines, meta, atlas, base_fg)
         img.save(os.path.join(tmp, f"{i:04d}.png"), compress_level=1)
     open(os.path.join(tmp, "done"), "w").close()
     if os.path.isfile(os.path.join(out_dir, "done")):

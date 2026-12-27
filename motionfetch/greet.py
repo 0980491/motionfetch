@@ -9,11 +9,12 @@ to loop it (a=a,s=3,v=1), and the command exits. The animation keeps playing
 in the scrollback while you type, scrolls away with the text, and is gone
 after `clear`.
 
-Text styles have no pixels, so they are rasterised once per animation, cell
-size and tint into ~/.cache/motionfetch/greet (raster.py). Every later
-terminal hands kitty the cached PNGs by path (t=f), so the hot path never
-imports numpy or PIL — that is the reason this module stands apart from
-cli.py, which takes ~100 ms longer to import.
+Text styles have no pixels (and a dot-screen stores only its grid), so they
+are rasterised once per animation, cell size and tint into
+~/.cache/motionfetch/greet (raster.py). Every later terminal hands kitty the
+cached PNGs by path (t=f), so the hot path never imports numpy or PIL — that
+is the reason this module stands apart from cli.py, which takes ~100 ms
+longer to import.
 
 The rotation lives in ~/.config/motionfetch/greet.json:
 
@@ -38,7 +39,7 @@ import subprocess
 import sys
 import termios
 
-from . import library
+from . import dotscreen, library
 
 CONFIG_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
@@ -402,6 +403,8 @@ def greet(name=None, cfg=None):
         remember_cells(cw, ch)
     else:
         cw, ch = 10, 20
+    if meta.get("mode") == dotscreen.MODE:
+        meta = dotscreen.layout(meta, cw, ch)
     proc = start_fetch(cfg["fetch"], cols)
     paths, gap = frame_paths(name, meta, cw, ch)   # overlaps with fastfetch
     info, info_w = read_fetch(proc)
